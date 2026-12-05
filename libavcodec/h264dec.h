@@ -180,6 +180,15 @@ typedef struct H264SliceContext {
     GetBitContext gb;
     ERContext *er;
 
+    /* Data partitioning: residual comes from gb_dpb (intra) or gb_dpc (inter),
+     * chosen per macroblock. Values not pointers: this struct is memcpy'd. */
+    GetBitContext gb_dpb;
+    GetBitContext gb_dpc;
+    int data_partitioning;
+    int dpb_available;
+    int dpc_available;
+    unsigned slice_id;
+
     int slice_num;
     int slice_type;
     int slice_type_nos;         ///< S free slice type (SI/SP are remapped to I/P)
@@ -544,6 +553,8 @@ typedef struct H264Context {
 
     int has_recovery_point;
 
+    int film_grain_warning_shown;
+
     int missing_fields;
 
     /* for frame threading, this is set to 1
@@ -560,6 +571,15 @@ typedef struct H264Context {
      * cropping */
     int width_from_caller;
     int height_from_caller;
+    int has_b_frames_from_caller;
+
+    struct {
+        uint32_t seen[MAX_SPS_COUNT + 1]; ///< includes the active SPS
+        int count;         ///< one past capacity once history is incomplete
+        int max_depth;     ///< highest depth saved over the decoder lifetime
+        int can_reset;     ///< no successful SPS setup since open or flush
+        uint32_t active_crc; ///< last successfully set up SPS payload
+    } sps_history;
 
     int enable_er;
     ERContext er;
@@ -689,8 +709,18 @@ void ff_h264_draw_horiz_band(const H264Context *h, H264SliceContext *sl, int y, 
  *
  * Parse the slice header, starting a new field/frame if necessary. If any
  * slices are queued for the previous field, they are decoded.
+ *
+ * @param queued set to the queued context, or NULL if the slice was discarded
  */
-int ff_h264_queue_decode_slice(H264Context *h, const H2645NAL *nal);
+int ff_h264_queue_decode_slice(H264Context *h, const H2645NAL *nal,
+                               H264SliceContext **queued);
+
+/**
+ * Attach a slice data partition B or C to the slice started by partition A.
+ */
+int ff_h264_attach_slice_partition(const H264Context *h, H264SliceContext *sl,
+                                   const H2645NAL *nal);
+
 int ff_h264_execute_decode_slices(H264Context *h);
 int ff_h264_update_thread_context(AVCodecContext *dst,
                                   const AVCodecContext *src);

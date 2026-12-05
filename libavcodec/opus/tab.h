@@ -26,6 +26,20 @@
 #include <stdint.h>
 
 #include "libavutil/attributes_internal.h"
+#include "libavutil/error.h"
+
+/**
+ * The clock of Opus: packet lengths, pre-skip and trimming count samples at
+ * 48 kHz whatever the sample rate of the stream.
+ */
+#define OPUS_TIMESTAMP_RATE 48000
+
+/**
+ * The pre-roll given to a decoder started inside the stream, in microseconds.
+ * It gives the decoder more time to converge than the 80 ms minimum of
+ * RFC 7845. A finite pre-roll does not guarantee bit-exact output.
+ */
+#define OPUS_SEEK_PREROLL_US 400000
 
 FF_VISIBILITY_PUSH_HIDDEN
 extern const uint16_t ff_opus_frame_duration[32];
@@ -63,7 +77,8 @@ extern const uint16_t ff_silk_model_pitch_contour_nb10ms[];
 extern const uint16_t ff_silk_model_pitch_contour_nb20ms[];
 extern const uint16_t ff_silk_model_pitch_contour_mbwb10ms[];
 extern const uint16_t ff_silk_model_pitch_contour_mbwb20ms[];
-
+extern const uint16_t ff_silk_model_lsf_weight_nbmb[32][10];
+extern const uint16_t ff_silk_model_lsf_weight_wb[32][16];
 extern const uint16_t ff_silk_model_ltp_filter[];
 extern const uint16_t ff_silk_model_ltp_filter0_sel[];
 extern const uint16_t ff_silk_model_ltp_filter1_sel[];

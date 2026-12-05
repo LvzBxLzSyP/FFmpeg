@@ -39,7 +39,7 @@
 #include "mux.h"
 #include "riff.h"
 #include "version.h"
-#include "vorbiscomment.h"
+#include "libavformat/vorbis/comment.h"
 #include "vvc.h"
 #include "wv.h"
 
@@ -70,7 +70,7 @@
 #include "libavcodec/itut35.h"
 #include "libavcodec/xiph.h"
 #include "libavcodec/mpeg4audio.h"
-#include "libavcodec/opus/tab.h"
+#include "libavcodec/opus/parse.h"
 
 /* Level 1 elements we create a SeekHead entry for:
  * Info, Tracks, Chapters, Attachments, Tags (potentially twice) and Cues */
@@ -253,6 +253,8 @@ typedef struct MatroskaMuxContext {
     int                 reserve_cues_space;
     int                 cluster_size_limit;
     int64_t             cluster_time_limit;
+    /// the clock of the file, in nanoseconds, 0 to pick it
+    int64_t             timestamp_scale;
     int                 write_crc;
     int                 is_live;
 
@@ -282,34 +284,6 @@ typedef struct MatroskaMuxContext {
 
 /** Seek preroll value for opus */
 #define OPUS_SEEK_PREROLL 80000000
-
-/**
- * Returns the duration of an Opus packet in samples.
- */
-static int parse_opus_packet_duration(const uint8_t *buf, int buf_size)
-{
-    int code   = buf[0] & 0x3;
-    int config = buf[0] >> 3;
-    int frame_count;
-
-    switch (code) {
-    default:
-        av_unreachable("code is in 0..3");
-    case 0:
-        frame_count = 1;
-        break;
-    case 1:
-    case 2:
-        frame_count = 2;
-        break;
-    case 3:
-        if (buf_size <= 1)
-            return AVERROR_INVALIDDATA;
-        frame_count = buf[1] & 0x3F;
-        break;
-    }
-    return frame_count * ff_opus_frame_duration[config];
-}
 
 static int ebml_id_size(uint32_t id)
 {
@@ -1097,7 +1071,7 @@ static int put_flac_codecpriv(AVFormatContext *s, AVIOContext *pb,
         snprintf(buf, sizeof(buf), "0x%"PRIx64, par->ch_layout.u.mask);
         av_dict_set(&dict, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", buf, 0);
 
-        len = ff_vorbiscomment_length(dict, vendor, NULL, 0);
+        len = ff_vorbis_comment_length(dict, vendor, NULL, 0);
         if (len < 0)
             return len;
         av_assert1(len < (1 << 24) - 4);
@@ -1105,7 +1079,7 @@ static int put_flac_codecpriv(AVFormatContext *s, AVIOContext *pb,
         avio_w8(pb, 0x84);
         avio_wb24(pb, len);
 
-        ff_vorbiscomment_write(pb, dict, vendor, NULL, 0);
+        ff_vorbis_comment_write(pb, dict, vendor, NULL, 0);
 
         av_dict_free(&dict);
     }
@@ -1735,10 +1709,6 @@ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMux
                                            const AVCodecParameters *par, AVIOContext *pb,
                                            mkv_track *track, const AVStream *st)
 {
-#if CONFIG_MATROSKA_MUXER
-    const AVDOVIDecoderConfigurationRecord *dovi;
-    const AVPacketSideData *sd;
-
     if (IS_SEEKABLE(s->pb, mkv)) {
         track->blockadditionmapping_offset = avio_tell(pb);
         // We can't know at this point if there will be a block with BlockAdditions, so
@@ -1754,13 +1724,16 @@ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMux
         }
     }
 
-    sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+#if CONFIG_MATROSKA_MUXER
+    const AVPacketSideData *sd =
+        av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
                                  AV_PKT_DATA_DOVI_CONF);
 
     if (!sd)
         return;
 
-    dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
+    const AVDOVIDecoderConfigurationRecord *dovi =
+        (const AVDOVIDecoderConfigurationRecord *)sd->data;
     if (dovi->dv_profile <= 10) {
         ebml_master mapping;
         uint8_t buf[ISOM_DVCC_DVVC_SIZE];
@@ -1784,6 +1757,26 @@ static void mkv_write_blockadditionmapping(AVFormatContext *s, const MatroskaMux
         put_ebml_binary(pb, MATROSKA_ID_BLKADDIDEXTRADATA, buf, sizeof(buf));
 
         end_ebml_master(pb, mapping);
+    }
+
+    sd = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data,
+                                 AV_PKT_DATA_HEVC_CONF);
+    if (sd) {
+        ebml_master mapping;
+        uint64_t expected_size = (2 + 1 + (sizeof(HVCE_BLOCK_TYPE_NAME) - 1))
+                                + (2 + 1 + 4)
+                                + (2 + ebml_length_size(sd->size) + sd->size);
+
+        mapping = start_ebml_master(pb, MATROSKA_ID_TRACKBLKADDMAPPING, expected_size);
+
+        put_ebml_string(pb, MATROSKA_ID_BLKADDIDNAME, HVCE_BLOCK_TYPE_NAME);
+        put_ebml_uint(pb, MATROSKA_ID_BLKADDIDTYPE, MATROSKA_BLOCK_ADD_ID_TYPE_HVCE);
+        put_ebml_binary(pb, MATROSKA_ID_BLKADDIDEXTRADATA, sd->data, sd->size);
+
+        end_ebml_master(pb, mapping);
+
+        // DV Profile 7 EL uses BlockAddID 1; ensure MaxBlockAdditionID reflects this.
+        track->max_blockaddid = FFMAX(track->max_blockaddid, 1);
     }
 #endif
 }
@@ -1911,13 +1904,16 @@ static int mkv_write_track_video(AVFormatContext *s, MatroskaMuxContext *mkv,
 }
 
 static void mkv_write_default_duration(mkv_track *track, AVIOContext *pb,
-                                       AVRational duration)
+                                       AVRational duration,
+                                       int64_t timestamp_scale)
 {
+    int64_t den = duration.den * timestamp_scale;
+
     put_ebml_uint(pb, MATROSKA_ID_TRACKDEFAULTDURATION,
                   1000000000LL * duration.num / duration.den);
-    track->default_duration_low  = 1000LL * duration.num / duration.den;
+    track->default_duration_low  = 1000000000LL * duration.num / den;
     track->default_duration_high = track->default_duration_low +
-                                    !!(1000LL * duration.num % duration.den);
+                                    !!(1000000000LL * duration.num % den);
 }
 
 static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
@@ -1933,6 +1929,7 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
     int output_sample_rate = 0;
     int j, ret;
     const AVDictionaryEntry *tag;
+    const char *language;
 
     if (par->codec_type == AVMEDIA_TYPE_ATTACHMENT)
         return 0;
@@ -1945,8 +1942,13 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
     if ((tag = av_dict_get(st->metadata, "title", NULL, 0)))
         put_ebml_string(pb, MATROSKA_ID_TRACKNAME, tag->value);
     tag = av_dict_get(st->metadata, "language", NULL, 0);
-    put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGE,
-                    tag && tag->value[0] ? tag->value : "und");
+    language = tag && tag->value[0] ? tag->value : "und";
+    if (strlen(language) == 3) {
+        const char *bibl = ff_convert_lang_to(language, AV_LANG_ISO639_2_BIBL);
+        if (bibl)
+            language = bibl;
+    }
+    put_ebml_string(pb, MATROSKA_ID_TRACKLANGUAGE, language);
 
     // The default value for TRACKFLAGDEFAULT is 1, so add element
     // if we need to clear it.
@@ -2042,7 +2044,8 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
             frame_rate = st->r_frame_rate;
 
         if (frame_rate.num > 0)
-            mkv_write_default_duration(track, pb, av_inv_q(frame_rate));
+            mkv_write_default_duration(track, pb, av_inv_q(frame_rate),
+                                       mkv->timestamp_scale);
 
         if (CONFIG_MATROSKA_MUXER && !native_id &&
             ff_codec_get_tag(ff_codec_movvideo_tags, par->codec_id) &&
@@ -2097,9 +2100,13 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
         put_ebml_uint(pb, MATROSKA_ID_TRACKTYPE, MATROSKA_TRACK_TYPE_AUDIO);
 
         audio_frame_samples = av_get_audio_frame_duration2(par, 0);
+        if (!audio_frame_samples)
+            audio_frame_samples = par->frame_size;
         if (audio_frame_samples)
-            mkv_write_default_duration(track, pb, (AVRational){ audio_frame_samples,
-                                                                par->sample_rate });
+            mkv_write_default_duration(track, pb,
+                                       (AVRational){ audio_frame_samples,
+                                                     par->sample_rate },
+                                       mkv->timestamp_scale);
         if (!native_id)
             // no mkv-specific ID, use ACM mode
             put_ebml_string(pb, MATROSKA_ID_CODECID, "A_MS/ACM");
@@ -2145,8 +2152,7 @@ static int mkv_write_track(AVFormatContext *s, MatroskaMuxContext *mkv,
         return AVERROR(EINVAL);
     }
 
-    if (!IS_WEBM(mkv))
-        mkv_write_blockadditionmapping(s, mkv, par, pb, track, st);
+    mkv_write_blockadditionmapping(s, mkv, par, pb, track, st);
 
     if (!IS_WEBM(mkv) || par->codec_id != AV_CODEC_ID_WEBVTT) {
         uint8_t *codecpriv;
@@ -2590,7 +2596,7 @@ static int mkv_write_info(AVFormatContext *s)
         return ret;
     pb = mkv->info.bc;
 
-    put_ebml_uint(pb, MATROSKA_ID_TIMECODESCALE, 1000000);
+    put_ebml_uint(pb, MATROSKA_ID_TIMECODESCALE, mkv->timestamp_scale);
     if ((tag = av_dict_get(s->metadata, "title", NULL, 0)))
         put_ebml_string(pb, MATROSKA_ID_TITLE, tag->value);
     if (!(s->flags & AVFMT_FLAG_BITEXACT)) {
@@ -2623,11 +2629,15 @@ static int mkv_write_info(AVFormatContext *s)
         int64_t metadata_duration = get_metadata_duration(s);
 
         if (s->duration > 0) {
-            int64_t scaledDuration = av_rescale(s->duration, 1000, AV_TIME_BASE);
+            int64_t scaledDuration =
+                av_rescale(s->duration, 1000000000LL,
+                           AV_TIME_BASE * mkv->timestamp_scale);
             put_ebml_float(pb, MATROSKA_ID_DURATION, scaledDuration);
             av_log(s, AV_LOG_DEBUG, "Write early duration from recording time = %" PRIu64 "\n", scaledDuration);
         } else if (metadata_duration > 0) {
-            int64_t scaledDuration = av_rescale(metadata_duration, 1000, AV_TIME_BASE);
+            int64_t scaledDuration =
+                av_rescale(metadata_duration, 1000000000LL,
+                           AV_TIME_BASE * mkv->timestamp_scale);
             put_ebml_float(pb, MATROSKA_ID_DURATION, scaledDuration);
             av_log(s, AV_LOG_DEBUG, "Write early duration from metadata = %" PRIu64 "\n", scaledDuration);
         } else if (s->pb->seekable & AVIO_SEEKABLE_NORMAL) {
@@ -2643,6 +2653,7 @@ static int mkv_write_header(AVFormatContext *s)
     MatroskaMuxContext *mkv = s->priv_data;
     AVIOContext *pb = s->pb;
     int ret, version = 2;
+    int cluster_time_limit_set;
 
     ret = avio_open_dyn_buf(&mkv->tmp_bc);
     if (ret < 0)
@@ -2719,6 +2730,7 @@ static int mkv_write_header(AVFormatContext *s)
 
     mkv->cluster_pos = -1;
 
+    cluster_time_limit_set = mkv->cluster_time_limit >= 0;
     // start a new cluster every 5 MB or 5 sec, or 32k / 1 sec for streaming or
     // after 4k and on a keyframe
     if (IS_SEEKABLE(pb, mkv)) {
@@ -2731,6 +2743,17 @@ static int mkv_write_header(AVFormatContext *s)
             mkv->cluster_time_limit = 1000;
         if (mkv->cluster_size_limit < 0)
             mkv->cluster_size_limit = 32 * 1024;
+    }
+    // From milliseconds to the clock of the file, within the reach of the
+    // 16-bit offset of a Block.
+    mkv->cluster_time_limit = av_rescale(mkv->cluster_time_limit, 1000000,
+                                         mkv->timestamp_scale);
+    if (mkv->cluster_time_limit > INT16_MAX) {
+        mkv->cluster_time_limit = INT16_MAX;
+        if (cluster_time_limit_set)
+            av_log(s, AV_LOG_WARNING, "cluster_time_limit capped to %"PRId64
+                   " ms by the timestamp scale\n",
+                   INT16_MAX * mkv->timestamp_scale / 1000000);
     }
 
     return 0;
@@ -2848,11 +2871,18 @@ static int mkv_write_block(void *logctx, MatroskaMuxContext *mkv,
 {
     const AVCodecParameters *par  = st->codecpar;
     uint8_t t35_buf[6 + AV_HDR_PLUS_MAX_PAYLOAD_SIZE];
+#define SMPTE_2094_APP5_MAX_SIZE 855
+    uint8_t smpte_2094_app5_buf[5 + SMPTE_2094_APP5_MAX_SIZE];
+    uint8_t *lcevc = NULL;
     uint8_t *side_data;
     size_t side_data_size;
     uint64_t additional_id;
     unsigned track_number = track->track_num;
-    EBML_WRITER(12);
+    // BlockGroup, Block, BlockDuration, DiscardPadding, BlockReference
+    // and BlockAdditions with three elements per BlockMore
+    // Don't forget to increment the number of BlockMore when adding
+    // support for writing a new blockadditional.
+    EBML_WRITER(5 + (1 + 4 /* BlockMore */ * 3));
     int ret;
 
     mkv->cur_block.track  = track;
@@ -2873,12 +2903,13 @@ static int mkv_write_block(void *logctx, MatroskaMuxContext *mkv,
         duration != track->default_duration_low))
         ebml_writer_add_uint(&writer, MATROSKA_ID_BLOCKDURATION, duration);
     else if (par->codec_id == AV_CODEC_ID_OPUS) {
-        ret = parse_opus_packet_duration(pkt->data, pkt->size);
+        ret = ff_opus_packet_samples(pkt->data, pkt->size);
         if (ret >= 0) {
             /* If the packet's duration is inconsistent with the coded duration,
              * add an explicit duration element. */
-            uint64_t parsed_duration = av_rescale_q(ret, (AVRational){1, 48000},
-                                                    st->time_base);
+            uint64_t parsed_duration =
+                av_rescale_q(ret, (AVRational){1, OPUS_TIMESTAMP_RATE},
+                             st->time_base);
             if (parsed_duration != duration)
                 ebml_writer_add_uint(&writer, MATROSKA_ID_BLOCKDURATION, duration);
         }
@@ -2919,8 +2950,8 @@ static int mkv_write_block(void *logctx, MatroskaMuxContext *mkv,
     if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
         side_data = av_packet_get_side_data(pkt,
                                             AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
-                                            &side_data_size);
-        if (side_data && side_data_size) {
+                                            NULL);
+        if (side_data) {
             uint8_t *payload = t35_buf;
             size_t payload_size = sizeof(t35_buf) - 6;
 
@@ -2939,6 +2970,46 @@ static int mkv_write_block(void *logctx, MatroskaMuxContext *mkv,
             track->max_blockaddid = FFMAX(track->max_blockaddid,
                                           MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
         }
+        side_data = av_packet_get_side_data(pkt,
+                                            AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5,
+                                            NULL);
+        if (side_data) {
+            uint8_t *payload = smpte_2094_app5_buf;
+            size_t payload_size = sizeof(smpte_2094_app5_buf) - 5;
+
+            bytestream_put_byte(&payload, ITU_T_T35_COUNTRY_CODE_US);
+            bytestream_put_be16(&payload, ITU_T_T35_PROVIDER_CODE_SMPTE);
+            bytestream_put_be16(&payload, 0x01); // provider_oriented_code
+
+            ret = av_dynamic_hdr_smpte2094_app5_to_t35((AVDynamicHDRSmpte2094App5 *)side_data,
+                                                       &payload, &payload_size);
+            if (ret < 0)
+                return ret;
+
+            mkv_write_blockadditional(&writer, smpte_2094_app5_buf, payload_size + 5,
+                                      MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
+            track->max_blockaddid = FFMAX(track->max_blockaddid,
+                                          MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
+        }
+        side_data = av_packet_get_side_data(pkt, AV_PKT_DATA_LCEVC,
+                                            &side_data_size);
+        if (side_data) {
+            size_t payload_size = side_data_size + 4;
+
+            lcevc = av_malloc(payload_size);
+            if (!lcevc)
+                return AVERROR(ENOMEM);
+
+            AV_WB8 (lcevc + 0, ITU_T_T35_COUNTRY_CODE_UK);
+            AV_WB8 (lcevc + 1, 0); // t35_uk_country_code_second_octet
+            AV_WB16(lcevc + 2, ITU_T_T35_PROVIDER_CODE_VNOVA);
+            memcpy (lcevc + 4, side_data, side_data_size);
+
+            mkv_write_blockadditional(&writer, lcevc, payload_size,
+                                      MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
+            track->max_blockaddid = FFMAX(track->max_blockaddid,
+                                          MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
+        }
     }
 
     ebml_writer_close_or_discard_master(&writer);
@@ -2951,11 +3022,17 @@ static int mkv_write_block(void *logctx, MatroskaMuxContext *mkv,
         writer.elements[0].id = MATROSKA_ID_SIMPLEBLOCK;
         if (keyframe)
             mkv->cur_block.flags |= 1 << 7;
+        if (pkt->flags & AV_PKT_FLAG_DISPOSABLE)
+            mkv->cur_block.flags |= 1;
     } else if (!keyframe)
         ebml_writer_add_sint(&writer, MATROSKA_ID_BLOCKREFERENCE,
-                             track->last_timestamp - ts);
+                             (pkt->flags & AV_PKT_FLAG_DISPOSABLE) ? 0 : track->last_timestamp - ts);
 
-    return ebml_writer_write(&writer, pb);
+    ret = ebml_writer_write(&writer, pb);
+
+    av_free(lcevc);
+
+    return ret;
 }
 
 static int mkv_end_cluster(AVFormatContext *s)
@@ -3059,6 +3136,7 @@ static int mkv_write_packet_internal(AVFormatContext *s, const AVPacket *pkt)
     int is_sub              = par->codec_type == AVMEDIA_TYPE_SUBTITLE;
     /* All subtitle blocks are considered to be keyframes. */
     int keyframe            = is_sub || !!(pkt->flags & AV_PKT_FLAG_KEY);
+    int discardable          = !!(pkt->flags & AV_PKT_FLAG_DISPOSABLE);
     int64_t duration        = FFMAX(pkt->duration, 0);
     int64_t cue_duration    = is_sub ? duration : 0;
     int ret;
@@ -3077,7 +3155,14 @@ static int mkv_write_packet_internal(AVFormatContext *s, const AVPacket *pkt)
             ret = mkv_end_cluster(s);
             if (ret < 0)
                 return ret;
-            av_log(s, AV_LOG_WARNING, "Starting new cluster due to timestamp\n");
+            av_log(s, AV_LOG_WARNING,
+                   "Starting new cluster due to %s timestamp jump in stream %d: "
+                   "timestamp %"PRId64" ms, current cluster timestamp %"PRId64
+                   " ms, delta %"PRId64" ms outside the signed 16-bit range\n",
+                   cluster_time < 0 ? "backward" : "forward", pkt->stream_index,
+                   av_rescale(ts, mkv->timestamp_scale, 1000000),
+                   av_rescale(mkv->cluster_pts, mkv->timestamp_scale, 1000000),
+                   av_rescale(cluster_time, mkv->timestamp_scale, 1000000));
         }
     }
 
@@ -3118,7 +3203,8 @@ static int mkv_write_packet_internal(AVFormatContext *s, const AVPacket *pkt)
         track->has_cue = 1;
     }
 
-    track->last_timestamp = ts;
+    if (!discardable)
+        track->last_timestamp = ts;
     mkv->duration   = FFMAX(mkv->duration,   ts + duration);
     track->duration = FFMAX(track->duration, ts + duration);
 
@@ -3345,30 +3431,28 @@ after_cues:
 
     if (mkv->track.bc) {
         // write Tracks master
-        if (!IS_WEBM(mkv)) {
-            AVIOContext *track_bc = mkv->track.bc;
+        AVIOContext *track_bc = mkv->track.bc;
 
-            for (unsigned i = 0; i < s->nb_streams; i++) {
-                const mkv_track *track = &mkv->tracks[i];
+        for (unsigned i = 0; i < s->nb_streams; i++) {
+            const mkv_track *track = &mkv->tracks[i];
 
-                if (!track->max_blockaddid)
-                    continue;
+            if (!track->max_blockaddid)
+                continue;
 
-                // We reserved a single byte to write this value.
-                av_assert0(track->max_blockaddid <= 0xFF);
+            // We reserved a single byte to write this value.
+            av_assert0(track->max_blockaddid <= 0xFF);
 
-                avio_seek(track_bc, track->blockadditionmapping_offset, SEEK_SET);
+            avio_seek(track_bc, track->blockadditionmapping_offset, SEEK_SET);
 
-                put_ebml_uint(track_bc, MATROSKA_ID_TRACKMAXBLKADDID,
-                              track->max_blockaddid);
-                if (track->max_blockaddid == MATROSKA_BLOCK_ADD_ID_ITU_T_T35) {
-                    ebml_master mapping_master = start_ebml_master(track_bc, MATROSKA_ID_TRACKBLKADDMAPPING, 8);
-                    put_ebml_uint(track_bc, MATROSKA_ID_BLKADDIDTYPE,
-                                  MATROSKA_BLOCK_ADD_ID_TYPE_ITU_T_T35);
-                    put_ebml_uint(track_bc, MATROSKA_ID_BLKADDIDVALUE,
-                                  MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
-                    end_ebml_master(track_bc, mapping_master);
-                }
+            put_ebml_uint(track_bc, MATROSKA_ID_TRACKMAXBLKADDID,
+                          track->max_blockaddid);
+            if (track->max_blockaddid == MATROSKA_BLOCK_ADD_ID_ITU_T_T35) {
+                ebml_master mapping_master = start_ebml_master(track_bc, MATROSKA_ID_TRACKBLKADDMAPPING, 8);
+                put_ebml_uint(track_bc, MATROSKA_ID_BLKADDIDTYPE,
+                              MATROSKA_BLOCK_ADD_ID_TYPE_ITU_T_T35);
+                put_ebml_uint(track_bc, MATROSKA_ID_BLKADDIDVALUE,
+                              MATROSKA_BLOCK_ADD_ID_ITU_T_T35);
+                end_ebml_master(track_bc, mapping_master);
             }
         }
 
@@ -3440,6 +3524,40 @@ static uint64_t mkv_get_uid(const mkv_track *tracks, int i, AVLFG *c)
     }
 }
 
+/**
+ * The clock of the file: the coarsest power of ten of a nanosecond, up to
+ * the de-facto standard millisecond, that is finer than half a sample of
+ * every audio stream, Opus counting at 48 kHz whatever its signalled rate.
+ * A Block holds a signed 16-bit offset from its Cluster, so a finer clock
+ * means shorter clusters, and with video the clock stays at 10 us or above
+ * to leave room for frame reordering. WebM keeps milliseconds, as its
+ * guidelines require.
+ */
+static int64_t mkv_timestamp_scale(AVFormatContext *s,
+                                   const MatroskaMuxContext *mkv)
+{
+    int64_t scale = 1000000, min_scale = 1, max_rate = 0;
+
+    if (mkv->timestamp_scale)
+        return mkv->timestamp_scale;
+    if (IS_WEBM(mkv))
+        return scale;
+    for (unsigned i = 0; i < s->nb_streams; i++) {
+        const AVCodecParameters *par = s->streams[i]->codecpar;
+
+        if (par->codec_type == AVMEDIA_TYPE_VIDEO)
+            min_scale = 10000;
+        if (par->codec_type != AVMEDIA_TYPE_AUDIO)
+            continue;
+        max_rate = FFMAX(max_rate, par->sample_rate);
+        if (par->codec_id == AV_CODEC_ID_OPUS)
+            max_rate = FFMAX(max_rate, OPUS_TIMESTAMP_RATE);
+    }
+    while (scale > min_scale && scale * max_rate > 500000000LL)
+        scale /= 10;
+    return scale;
+}
+
 static int mkv_init(struct AVFormatContext *s)
 {
     FFFormatContext *const si = ffformatcontext(s);
@@ -3476,6 +3594,7 @@ static int mkv_init(struct AVFormatContext *s)
         mkv->write_crc = 0;
     } else
         mkv->mode = MODE_MATROSKAv2;
+    mkv->timestamp_scale = mkv_timestamp_scale(s, mkv);
 
     mkv->cur_audio_pkt = ffformatcontext(s)->pkt;
 
@@ -3530,8 +3649,7 @@ static int mkv_init(struct AVFormatContext *s)
             track->uid = mkv_get_uid(mkv->tracks, i, &c);
         }
 
-        // ms precision is the de-facto standard timescale for mkv files
-        avpriv_set_pts_info(st, 64, 1, 1000);
+        avpriv_set_pts_info(st, 64, mkv->timestamp_scale, 1000000000);
 
         if (st->codecpar->codec_type == AVMEDIA_TYPE_ATTACHMENT) {
             if (IS_WEBM(mkv)) {
@@ -3605,6 +3723,7 @@ static const AVOption options[] = {
     { "cues_to_front", "move Cues (the index) to the front by shifting data if necessary", OFFSET(move_cues_to_front), AV_OPT_TYPE_BOOL, { .i64 = 0}, 0, 1, FLAGS },
     { "cluster_size_limit",  "store at most the provided amount of bytes in a cluster",                                     OFFSET(cluster_size_limit), AV_OPT_TYPE_INT  , { .i64 = -1 }, -1, INT_MAX,   FLAGS },
     { "cluster_time_limit",  "store at most the provided number of milliseconds in a cluster",                               OFFSET(cluster_time_limit), AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, FLAGS },
+    { "timestamp_scale", "clock of the file in nanoseconds, 0 to pick one finer than a sample", OFFSET(timestamp_scale), AV_OPT_TYPE_INT64, { .i64 = 0 }, 0, 1000000000, FLAGS },
     { "dash", "create a WebM file conforming to WebM DASH specification", OFFSET(is_dash), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
     { "dash_track_number", "track number for the DASH stream", OFFSET(dash_track_number), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, INT_MAX, FLAGS },
     { "live", "write files assuming it is a live stream", OFFSET(is_live), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },

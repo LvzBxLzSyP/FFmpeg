@@ -68,6 +68,21 @@ static const enum AVPixelFormat pix_fmts_10bit[] = {
     AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10
 };
 
+static const enum AVPixelFormat pix_fmts_12bit[] = {
+    AV_PIX_FMT_GRAY12, AV_PIX_FMT_YUV420P12,
+    AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV444P12
+};
+
+static const enum AVPixelFormat pix_fmts_14bit[] = {
+    AV_PIX_FMT_GRAY14, AV_PIX_FMT_YUV420P14,
+    AV_PIX_FMT_YUV422P14, AV_PIX_FMT_YUV444P14
+};
+
+static const enum AVPixelFormat pix_fmts_16bit[] = {
+    AV_PIX_FMT_GRAY16, AV_PIX_FMT_YUV420P16,
+    AV_PIX_FMT_YUV422P16, AV_PIX_FMT_YUV444P16
+};
+
 static int get_format(const H266RawSPS *sps)
 {
     switch (sps->sps_bitdepth_minus8) {
@@ -75,6 +90,12 @@ static int get_format(const H266RawSPS *sps)
         return pix_fmts_8bit[sps->sps_chroma_format_idc];
     case 2:
         return pix_fmts_10bit[sps->sps_chroma_format_idc];
+    case 4:
+        return pix_fmts_12bit[sps->sps_chroma_format_idc];
+    case 6:
+        return pix_fmts_14bit[sps->sps_chroma_format_idc];
+    case 8:
+        return pix_fmts_16bit[sps->sps_chroma_format_idc];
     }
     return AV_PIX_FMT_NONE;
 }
@@ -104,7 +125,7 @@ static int find_frame_end(AVCodecParserContext *s, const uint8_t *buf,
         // 7.4.2.4.3 and 7.4.2.4.4
         if ((nut >= VVC_OPI_NUT && nut <= VVC_PREFIX_APS_NUT &&
              nut != VVC_PH_NUT) || nut == VVC_AUD_NUT
-            || (nut == VVC_PREFIX_SEI_NUT && !pc->frame_start_found)
+            || nut == VVC_PREFIX_SEI_NUT
             || nut == VVC_RSV_NVCL_26 || nut == VVC_UNSPEC_28
             || nut == VVC_UNSPEC_29) {
             if (pc->frame_start_found) {

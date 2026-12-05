@@ -30,6 +30,7 @@
 #include <math.h>
 
 #include "libavutil/avassert.h"
+#include "libavutil/bprint.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/dict.h"
 #include "libavutil/ffmath.h"
@@ -433,10 +434,11 @@ static int config_audio_output(AVFilterLink *outlink)
     EBUR128Context *ebur128 = ctx->priv;
     const int nb_channels = outlink->ch_layout.nb_channels;
 
-#define BACK_MASK (AV_CH_BACK_LEFT    |AV_CH_BACK_CENTER    |AV_CH_BACK_RIGHT| \
-                   AV_CH_TOP_BACK_LEFT|AV_CH_TOP_BACK_CENTER|AV_CH_TOP_BACK_RIGHT| \
-                   AV_CH_SIDE_LEFT                          |AV_CH_SIDE_RIGHT| \
-                   AV_CH_SURROUND_DIRECT_LEFT               |AV_CH_SURROUND_DIRECT_RIGHT)
+    /* Height channels always use a weight of 1.0 in ITU-R BS.1770. */
+#define WEIGHT_1_41_MASK (AV_CH_BACK_LEFT             |AV_CH_BACK_CENTER          | \
+                          AV_CH_BACK_RIGHT            |AV_CH_SIDE_LEFT            | \
+                          AV_CH_SIDE_RIGHT            |AV_CH_SURROUND_DIRECT_LEFT | \
+                          AV_CH_SURROUND_DIRECT_RIGHT)
 
     ebur128->nb_channels  = nb_channels;
     ebur128->dsp.y        = av_calloc(nb_channels, 3 * sizeof(*ebur128->dsp.y));
@@ -445,15 +447,22 @@ static int config_audio_output(AVFilterLink *outlink)
     if (!ebur128->ch_weighting || !ebur128->dsp.y || !ebur128->dsp.z)
         return AVERROR(ENOMEM);
 
-#define I400_BINS(x)  ((x) * 4 / 10)
+#define I400_BINS(x)  ((x) * 2 / 5)
 #define I3000_BINS(x) ((x) * 3)
+
+    if (outlink->sample_rate  > INT_MAX/3U || outlink->sample_rate < 3)
+        return AVERROR(EINVAL);
 
     ebur128->i400.cache_size = I400_BINS(outlink->sample_rate);
     ebur128->i3000.cache_size = I3000_BINS(outlink->sample_rate);
+    size_t i400_count, i3000_count;
+    if (av_size_mult(nb_channels, ebur128->i400.cache_size,  &i400_count)  < 0 || i400_count  > INT_MAX ||
+        av_size_mult(nb_channels, ebur128->i3000.cache_size, &i3000_count) < 0 || i3000_count > INT_MAX)
+        return AVERROR(EINVAL);
     ebur128->i400.sum = av_calloc(nb_channels, sizeof(*ebur128->i400.sum));
     ebur128->i3000.sum = av_calloc(nb_channels, sizeof(*ebur128->i3000.sum));
-    ebur128->i400.cache = av_calloc(nb_channels * ebur128->i400.cache_size, sizeof(*ebur128->i400.cache));
-    ebur128->i3000.cache = av_calloc(nb_channels * ebur128->i3000.cache_size, sizeof(*ebur128->i3000.cache));
+    ebur128->i400.cache  = av_calloc(i400_count,  sizeof(*ebur128->i400.cache));
+    ebur128->i3000.cache = av_calloc(i3000_count, sizeof(*ebur128->i3000.cache));
     if (!ebur128->i400.sum || !ebur128->i3000.sum ||
         !ebur128->i400.cache || !ebur128->i3000.cache)
         return AVERROR(ENOMEM);
@@ -463,7 +472,7 @@ static int config_audio_output(AVFilterLink *outlink)
         const enum AVChannel chl = av_channel_layout_channel_from_index(&outlink->ch_layout, i);
         if (chl == AV_CHAN_LOW_FREQUENCY || chl == AV_CHAN_LOW_FREQUENCY_2) {
             ebur128->ch_weighting[i] = 0;
-        } else if (chl < 64 && (1ULL << chl) & BACK_MASK) {
+        } else if (chl < 64 && (1ULL << chl) & WEIGHT_1_41_MASK) {
             ebur128->ch_weighting[i] = 1.41;
         } else {
             ebur128->ch_weighting[i] = 1.0;
@@ -936,31 +945,35 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *insamples)
             }
 
             if (ebur128->loglevel != AV_LOG_QUIET) {
-            if (ebur128->scale == SCALE_TYPE_ABSOLUTE) {
-                av_log(ctx, ebur128->loglevel, "t: %-10s " LOG_FMT,
-                       av_ts2timestr(pts, &outlink->time_base),
-                       ebur128->target, loudness_400, loudness_3000,
-                       ebur128->integrated_loudness, "LUFS", ebur128->loudness_range);
-            } else {
-                av_log(ctx, ebur128->loglevel, "t: %-10s " LOG_FMT,
-                       av_ts2timestr(pts, &outlink->time_base),
-                       ebur128->target, loudness_400-ebur128->target, loudness_3000-ebur128->target,
-                       ebur128->integrated_loudness-ebur128->target, "LU", ebur128->loudness_range);
-            }
+                AVBPrint bp;
+
+                av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+                if (ebur128->scale == SCALE_TYPE_ABSOLUTE) {
+                    av_bprintf(&bp, "t: %-10s " LOG_FMT,
+                               av_ts2timestr(pts, &outlink->time_base),
+                               ebur128->target, loudness_400, loudness_3000,
+                               ebur128->integrated_loudness, "LUFS", ebur128->loudness_range);
+                } else {
+                    av_bprintf(&bp, "t: %-10s " LOG_FMT,
+                               av_ts2timestr(pts, &outlink->time_base),
+                               ebur128->target, loudness_400-ebur128->target, loudness_3000-ebur128->target,
+                               ebur128->integrated_loudness-ebur128->target, "LU", ebur128->loudness_range);
+                }
 
 #define PRINT_PEAKS(str, sp, ptype) do {                            \
     if (ebur128->peak_mode & PEAK_MODE_ ## ptype ## _PEAKS) {       \
-        av_log(ctx, ebur128->loglevel, "  " str ":");               \
+        av_bprintf(&bp, "  " str ":");                              \
         for (int ch = 0; ch < nb_channels; ch++)                    \
-            av_log(ctx, ebur128->loglevel, " %5.1f", DBFS(sp[ch])); \
-        av_log(ctx, ebur128->loglevel, " dBFS");                    \
+            av_bprintf(&bp, " %5.1f", DBFS(sp[ch]));                \
+        av_bprintf(&bp, " dBFS");                                   \
     }                                                               \
 } while (0)
 
-            PRINT_PEAKS("SPK", ebur128->sample_peaks, SAMPLES);
-            PRINT_PEAKS("FTPK", ebur128->true_peaks_per_frame, TRUE);
-            PRINT_PEAKS("TPK", ebur128->true_peaks,   TRUE);
-            av_log(ctx, ebur128->loglevel, "\n");
+                PRINT_PEAKS("SPK", ebur128->sample_peaks, SAMPLES);
+                PRINT_PEAKS("FTPK", ebur128->true_peaks_per_frame, TRUE);
+                PRINT_PEAKS("TPK", ebur128->true_peaks,   TRUE);
+                ff_filter_log_lines(ctx, ebur128->loglevel, &bp);
+                av_bprint_finalize(&bp, NULL);
             }
         }
     }
@@ -1052,29 +1065,33 @@ static av_cold void uninit(AVFilterContext *ctx)
     }
 
     if (ebur128->nb_channels > 0) {
-    av_log(ctx, AV_LOG_INFO, "Summary:\n\n"
-           "  Integrated loudness:\n"
-           "    I:         %5.1f LUFS\n"
-           "    Threshold: %5.1f LUFS\n\n"
-           "  Loudness range:\n"
-           "    LRA:       %5.1f LU\n"
-           "    Threshold: %5.1f LUFS\n"
-           "    LRA low:   %5.1f LUFS\n"
-           "    LRA high:  %5.1f LUFS",
-           ebur128->integrated_loudness, ebur128->i400.rel_threshold,
-           ebur128->loudness_range,      ebur128->i3000.rel_threshold,
-           ebur128->lra_low, ebur128->lra_high);
+        AVBPrint bp;
+
+        av_bprint_init(&bp, 0, AV_BPRINT_SIZE_AUTOMATIC);
+        av_bprintf(&bp, "Summary:\n\n"
+                   "  Integrated loudness:\n"
+                   "    I:         %5.1f LUFS\n"
+                   "    Threshold: %5.1f LUFS\n\n"
+                   "  Loudness range:\n"
+                   "    LRA:       %5.1f LU\n"
+                   "    Threshold: %5.1f LUFS\n"
+                   "    LRA low:   %5.1f LUFS\n"
+                   "    LRA high:  %5.1f LUFS",
+                   ebur128->integrated_loudness, ebur128->i400.rel_threshold,
+                   ebur128->loudness_range,      ebur128->i3000.rel_threshold,
+                   ebur128->lra_low, ebur128->lra_high);
 
 #define PRINT_PEAK_SUMMARY(str, value, ptype) do {               \
     if (ebur128->peak_mode & PEAK_MODE_ ## ptype ## _PEAKS) {    \
-        av_log(ctx, AV_LOG_INFO, "\n\n  " str " peak:\n"         \
-               "    Peak:      %5.1f dBFS", value);              \
+        av_bprintf(&bp, "\n\n  " str " peak:\n"                  \
+                   "    Peak:      %5.1f dBFS", value);          \
     }                                                            \
 } while (0)
 
-    PRINT_PEAK_SUMMARY("Sample", ebur128->sample_peak, SAMPLES);
-    PRINT_PEAK_SUMMARY("True",   ebur128->true_peak,   TRUE);
-    av_log(ctx, AV_LOG_INFO, "\n");
+        PRINT_PEAK_SUMMARY("Sample", ebur128->sample_peak, SAMPLES);
+        PRINT_PEAK_SUMMARY("True",   ebur128->true_peak,   TRUE);
+        av_log(ctx, AV_LOG_INFO, "%s\n", bp.str);
+        av_bprint_finalize(&bp, NULL);
     }
 
     av_freep(&ebur128->y_line_ref);

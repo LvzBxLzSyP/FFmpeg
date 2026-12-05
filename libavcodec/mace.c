@@ -214,12 +214,12 @@ static void chomp6(ChannelData *chd, int16_t *output, uint8_t val, int tab_idx)
     current = mace_broken_clip_int16(current + chd->level);
 
     chd->level = (current*chd->factor) >> 15;
-    current >>= 1;
 
-    output[0] = QT_8S_2_16S(chd->previous + chd->prev2 -
-                            ((chd->prev2-current) >> 2));
-    output[1] = QT_8S_2_16S(chd->previous + current +
-                            ((chd->prev2-current) >> 2));
+    /* Keep the full predictor precision and round each interpolation term. */
+    output[0] = QT_8S_2_16S((chd->previous >> 1) +
+                            ((3 * chd->prev2) >> 3) + (current >> 3));
+    output[1] = QT_8S_2_16S((chd->previous >> 1) +
+                            (chd->prev2 >> 3) + ((3 * current) >> 3));
     chd->prev2 = chd->previous;
     chd->previous = current;
 }
@@ -252,7 +252,10 @@ static int mace_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
 
     /* get output buffer */
-    frame->nb_samples = 3 * (buf_size << (1 - is_mace3)) / channels;
+    int64_t nb_samples = 3 * ((int64_t)buf_size << (1 - is_mace3)) / channels;
+    if (nb_samples > INT_MAX)
+        return AVERROR_INVALIDDATA;
+    frame->nb_samples = nb_samples;
     if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
         return ret;
     samples = (int16_t **)frame->extended_data;

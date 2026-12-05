@@ -26,6 +26,7 @@
 #include <TargetConditionals.h>
 #include <VideoToolbox/VideoToolbox.h>
 
+#include "libavutil/attributes.h"
 #include "libavutil/avassert.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
@@ -35,6 +36,7 @@
 
 #include "atsc_a53.h"
 #include "codec_internal.h"
+#include "dts_gen.h"
 #include "encode.h"
 #include "h264.h"
 #include "h264_sei.h"
@@ -62,6 +64,22 @@ enum { kVTQPModulationLevel_Disable = 0 };
 #ifndef TARGET_CPU_ARM64
 #   define TARGET_CPU_ARM64 0
 #endif
+
+/*
+ * Upper bound of the reorder depth of VideoToolbox H.264 and HEVC
+ * output, in frames. It is published as AVCodecContext.has_b_frames
+ * and is the reorder delay used to derive dts when reorder_delay is
+ * auto.
+ *
+ * The VideoToolbox API does not report the depth, so the value was
+ * measured from encoder output on macOS 15 (Apple silicon). It bounds
+ * the real depth instead of matching it everywhere: the software
+ * H.264 encoder (require_sw) reorders by one frame, and untested
+ * devices may reorder less. Keeping one value for every encoder is
+ * safe because overstating only lowers dts, while understating makes
+ * dts non-monotonic, and it is simpler than branching per encoder.
+ */
+#define REORDER_DELAY 2
 
 typedef OSStatus (*getParameterSetAtIndex)(CMFormatDescriptionRef videoDesc,
                                            size_t parameterSetIndex,
@@ -259,11 +277,13 @@ typedef struct VTEncContext {
     BufNode *q_head;
     BufNode *q_tail;
 
+    /* Nodes handed to VideoToolbox and not reported back yet. */
+    BufNode *submitted_head;
+
     int64_t frame_ct_out;
     int64_t frame_ct_in;
 
-    int64_t first_pts;
-    int64_t dts_delta;
+    FFDTSGen dts_gen;
 
     int profile;
     int level;
@@ -289,6 +309,7 @@ typedef struct VTEncContext {
     int power_efficient;
     int max_ref_frames;
     int spatialaq;
+    int reorder_delay;
 } VTEncContext;
 
 static void vtenc_free_buf_node(BufNode *info)
@@ -382,32 +403,47 @@ static void clear_frame_queue(VTEncContext *vtctx)
     set_async_error(vtctx, 0);
 }
 
+static void vtenc_submitted_clear(VTEncContext *vtctx)
+{
+    BufNode *info;
+
+    pthread_mutex_lock(&vtctx->lock);
+
+    while (vtctx->submitted_head) {
+        info = vtctx->submitted_head->next;
+        vtenc_free_buf_node(vtctx->submitted_head);
+        vtctx->submitted_head = info;
+    }
+
+    pthread_mutex_unlock(&vtctx->lock);
+}
+
 static void vtenc_reset(VTEncContext *vtctx)
 {
     if (vtctx->session) {
+        /* The session may be retained elsewhere; invalidate before
+         * release so teardown is deterministic.
+         */
+        VTCompressionSessionInvalidate(vtctx->session);
         CFRelease(vtctx->session);
         vtctx->session = NULL;
     }
+
+    vtenc_submitted_clear(vtctx);
 
     if (vtctx->supported_props) {
         CFRelease(vtctx->supported_props);
         vtctx->supported_props = NULL;
     }
 
-    if (vtctx->color_primaries) {
-        CFRelease(vtctx->color_primaries);
-        vtctx->color_primaries = NULL;
-    }
-
-    if (vtctx->transfer_function) {
-        CFRelease(vtctx->transfer_function);
-        vtctx->transfer_function = NULL;
-    }
-
-    if (vtctx->ycbcr_matrix) {
-        CFRelease(vtctx->ycbcr_matrix);
-        vtctx->ycbcr_matrix = NULL;
-    }
+    /* The colorimetry fields hold references borrowed from CoreVideo (Get
+     * semantics). Releasing them would free CoreVideo's cached string for
+     * codepoints without a constant name, and later lookups of the same
+     * codepoint would hand out a dangling pointer.
+     */
+    vtctx->color_primaries = NULL;
+    vtctx->transfer_function = NULL;
+    vtctx->ycbcr_matrix = NULL;
 }
 
 static int vtenc_q_pop(VTEncContext *vtctx, bool wait, CMSampleBufferRef *buf, ExtraSEI *sei)
@@ -472,6 +508,37 @@ static void vtenc_q_push(VTEncContext *vtctx, BufNode *info)
 
     pthread_cond_signal(&vtctx->cv_sample_sent);
     pthread_mutex_unlock(&vtctx->lock);
+}
+
+static void vtenc_submitted_add(VTEncContext *vtctx, BufNode *info)
+{
+    pthread_mutex_lock(&vtctx->lock);
+
+    info->next = vtctx->submitted_head;
+    vtctx->submitted_head = info;
+
+    pthread_mutex_unlock(&vtctx->lock);
+}
+
+static BufNode *vtenc_submitted_remove(VTEncContext *vtctx, void *refcon)
+{
+    BufNode **link;
+    BufNode *info;
+
+    pthread_mutex_lock(&vtctx->lock);
+
+    link = &vtctx->submitted_head;
+    while (*link && *link != refcon)
+        link = &(*link)->next;
+    info = *link;
+    if (info) {
+        *link = info->next;
+        info->next = NULL;
+    }
+
+    pthread_mutex_unlock(&vtctx->lock);
+
+    return info;
 }
 
 static int count_nalus(size_t length_code_size,
@@ -548,6 +615,7 @@ static CMVideoCodecType get_cm_codec_type(AVCodecContext *avctx,
 
         default:
             av_log(avctx, AV_LOG_ERROR, "Unknown profile ID: %d, using auto\n", profile);
+            av_fallthrough;
         case AV_PROFILE_UNKNOWN:
             if (desc &&
                 ((desc->flags & AV_PIX_FMT_FLAG_ALPHA) ||
@@ -744,7 +812,12 @@ static void vtenc_output_callback(
 {
     AVCodecContext *avctx = ctx;
     VTEncContext   *vtctx = avctx->priv_data;
-    BufNode *info = sourceFrameCtx;
+    BufNode *info;
+
+    info = vtenc_submitted_remove(vtctx, sourceFrameCtx);
+    /* The node may already be gone if the session was reset. */
+    if (!info)
+        return;
 
     av_buffer_unref(&info->frame_buf);
     if (vtctx->async_error) {
@@ -760,6 +833,7 @@ static void vtenc_output_callback(
     }
 
     if (!sample_buffer) {
+        vtenc_free_buf_node(info);
         return;
     }
 
@@ -1270,6 +1344,7 @@ static int vtenc_create_encoder(AVCodecContext   *avctx,
                                           bit_rate_num);
             if (status == kVTPropertyNotSupportedErr) {
                 av_log(avctx, AV_LOG_ERROR, "-constant_bit_rate true is not supported by the encoder.\n");
+                CFRelease(bit_rate_num);
                 return AVERROR_EXTERNAL;
             }
         } else {
@@ -1661,7 +1736,7 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
     if (vtctx->codec_id == AV_CODEC_ID_H264) {
         vtctx->get_param_set_func = CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
 
-        vtctx->has_b_frames = avctx->max_b_frames > 0;
+        vtctx->has_b_frames = avctx->max_b_frames > 0 ? REORDER_DELAY : 0;
         if(vtctx->has_b_frames && (0xFF & vtctx->profile) == AV_PROFILE_H264_BASELINE){
             av_log(avctx, AV_LOG_WARNING, "Cannot use B-frames with baseline profile. Output will not contain B-frames.\n");
             vtctx->has_b_frames = 0;
@@ -1677,8 +1752,7 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
         vtctx->get_param_set_func = compat_keys.CMVideoFormatDescriptionGetHEVCParameterSetAtIndex;
         if (!vtctx->get_param_set_func) return AVERROR(EINVAL);
         if (!get_vt_hevc_profile_level(avctx, &profile_level)) return AVERROR(EINVAL);
-        // HEVC has b-byramid
-        vtctx->has_b_frames = avctx->max_b_frames > 0 ? 2 : 0;
+        vtctx->has_b_frames = avctx->max_b_frames > 0 ? REORDER_DELAY : 0;
     } else if (vtctx->codec_id == AV_CODEC_ID_PRORES) {
         avctx->codec_tag = av_bswap32(codec_type);
     }
@@ -1728,8 +1802,6 @@ static int vtenc_configure_encoder(AVCodecContext *avctx)
             goto init_cleanup;
     }
 
-    vtctx->dts_delta = vtctx->has_b_frames ? -1 : 0;
-
     get_cv_gamma(avctx, &gamma_level);
     vtctx->transfer_function = av_map_videotoolbox_color_trc_from_av(avctx->color_trc);
     vtctx->ycbcr_matrix = av_map_videotoolbox_color_matrix_from_av(avctx->colorspace);
@@ -1773,6 +1845,7 @@ static av_cold int vtenc_init(AVCodecContext *avctx)
     VTEncContext    *vtctx = avctx->priv_data;
     CFBooleanRef    has_b_frames_cfbool;
     int             status;
+    int             delay;
 
     pthread_once(&once_ctrl, loadVTEncSymbols);
 
@@ -1792,14 +1865,24 @@ static av_cold int vtenc_init(AVCodecContext *avctx)
 
     if (!status && has_b_frames_cfbool) {
         //Some devices don't output B-frames for main profile, even if requested.
-        // HEVC has b-pyramid
         if (CFBooleanGetValue(has_b_frames_cfbool))
-            vtctx->has_b_frames = avctx->codec_id == AV_CODEC_ID_HEVC ? 2 : 1;
+            vtctx->has_b_frames = REORDER_DELAY;
         else
             vtctx->has_b_frames = 0;
         CFRelease(has_b_frames_cfbool);
     }
     avctx->has_b_frames = vtctx->has_b_frames;
+
+    delay = vtctx->reorder_delay;
+    if (delay == FF_DTS_GEN_DELAY_AUTO)
+        delay = vtctx->has_b_frames;
+
+    status = ff_dts_gen_init(avctx, &vtctx->dts_gen, delay);
+    if (status < 0)
+        return status;
+
+    if (vtctx->dts_gen.delay >= 0)
+        avctx->has_b_frames = vtctx->dts_gen.delay;
 
     return 0;
 }
@@ -2150,7 +2233,7 @@ static int copy_replace_length_codes(
             uint8_t *new_sei;
             old_sei_length = find_sei_end(avctx, dst_box, box_len, &new_sei);
             if (old_sei_length < 0)
-                return status;
+                return old_sei_length;
 
             wrote_bytes = write_sei(sei,
                                     SEI_TYPE_USER_DATA_REGISTERED_ITU_T_T35,
@@ -2218,11 +2301,8 @@ static int vtenc_cm_to_avpacket(
     size_t  in_buf_size;
     size_t  out_buf_size;
     size_t  sei_nalu_size = 0;
-    int64_t dts_delta;
-    int64_t time_base_num;
     int nalu_count;
     CMTime  pts;
-    CMTime  dts;
     CMVideoFormatDescriptionRef vid_fmt;
 
     vtenc_get_frame_info(sample_buffer, &is_key_frame);
@@ -2309,21 +2389,14 @@ static int vtenc_cm_to_avpacket(
     }
 
     pts = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
-    dts = CMSampleBufferGetDecodeTimeStamp      (sample_buffer);
 
-    if (CMTIME_IS_INVALID(dts)) {
-        if (!vtctx->has_b_frames) {
-            dts = pts;
-        } else {
-            av_log(avctx, AV_LOG_ERROR, "DTS is invalid.\n");
-            return AVERROR_EXTERNAL;
-        }
+    if (CMTIME_IS_INVALID(pts)) {
+        av_log(avctx, AV_LOG_ERROR, "PTS is invalid.\n");
+        return AVERROR_EXTERNAL;
     }
 
-    dts_delta = vtctx->dts_delta >= 0 ? vtctx->dts_delta : 0;
-    time_base_num = avctx->time_base.num;
-    pkt->pts = pts.value / time_base_num;
-    pkt->dts = dts.value / time_base_num - dts_delta;
+    pkt->pts = av_rescale_q(pts.value, (AVRational){1, pts.timescale}, avctx->time_base);
+    ff_dts_gen_fill_pkt(avctx, &vtctx->dts_gen, pkt);
 
     return 0;
 }
@@ -2453,8 +2526,8 @@ static int create_cv_pixel_buffer(AVCodecContext   *avctx,
     return 0;
 }
 
-static int create_encoder_dict_h264(const AVFrame *frame,
-                                    CFDictionaryRef* dict_out)
+static int create_encoder_dict(const AVFrame *frame,
+                               CFDictionaryRef* dict_out)
 {
     CFDictionaryRef dict = NULL;
     if (frame->pict_type == AV_PICTURE_TYPE_I) {
@@ -2487,7 +2560,7 @@ static int vtenc_send_frame(AVCodecContext *avctx,
     if (status)
         goto out;
 
-    status = create_encoder_dict_h264(frame, &frame_dict);
+    status = create_encoder_dict(frame, &frame_dict);
     if (status)
         goto out;
 
@@ -2502,6 +2575,9 @@ static int vtenc_send_frame(AVCodecContext *avctx,
 #endif
 
     time = CMTimeMake(frame->pts * avctx->time_base.num, avctx->time_base.den);
+
+    vtenc_submitted_add(vtctx, node);
+
     status = VTCompressionSessionEncodeFrame(
         vtctx->session,
         cv_img,
@@ -2511,11 +2587,12 @@ static int vtenc_send_frame(AVCodecContext *avctx,
         node,
         NULL
     );
+    /* The submitted list owns the node even when EncodeFrame() fails. */
+    node = NULL;
 
     if (status) {
         av_log(avctx, AV_LOG_ERROR, "Cannot encode frame: %d\n", status);
         status = AVERROR_EXTERNAL;
-        // Not necessary, just in case new code put after here
         goto out;
     }
 
@@ -2537,7 +2614,6 @@ static av_cold int vtenc_frame(
     int            *got_packet)
 {
     VTEncContext *vtctx = avctx->priv_data;
-    bool get_frame;
     int status;
     CMSampleBufferRef buf = NULL;
     ExtraSEI sei = {0};
@@ -2550,11 +2626,7 @@ static av_cold int vtenc_frame(
             goto end_nopkt;
         }
 
-        if (vtctx->frame_ct_in == 0) {
-            vtctx->first_pts = frame->pts;
-        } else if(vtctx->frame_ct_in == vtctx->has_b_frames) {
-            vtctx->dts_delta = frame->pts - vtctx->first_pts;
-        }
+        ff_dts_gen_record_pts(&vtctx->dts_gen, frame->pts);
 
         vtctx->frame_ct_in++;
     } else if(!vtctx->flushing) {
@@ -2571,11 +2643,6 @@ static av_cold int vtenc_frame(
     }
 
     *got_packet = 0;
-    get_frame = vtctx->dts_delta >= 0 || !frame;
-    if (!get_frame) {
-        status = 0;
-        goto end_nopkt;
-    }
 
     status = vtenc_q_pop(vtctx, !frame, &buf, &sei);
     if (status) goto end_nopkt;
@@ -2641,6 +2708,9 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
     }
 
     time = CMTimeMake(0, avctx->time_base.den);
+
+    vtenc_submitted_add(vtctx, node);
+
     status = VTCompressionSessionEncodeFrame(vtctx->session,
                                              pix_buf,
                                              time,
@@ -2648,6 +2718,7 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
                                              NULL,
                                              node,
                                              NULL);
+    node = NULL;
 
     if (status) {
         av_log(avctx,
@@ -2657,7 +2728,6 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
         status = AVERROR_EXTERNAL;
         goto pe_cleanup;
     }
-    node = NULL;
 
     //Populates extradata - output frames are flushed and param sets are available.
     status = VTCompressionSessionCompleteFrames(vtctx->session,
@@ -2674,9 +2744,14 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
         goto pe_cleanup;
     }
 
+    if (!buf) {
+        // VideoToolbox reports a dropped frame as success with no buffer.
+        av_log(avctx, AV_LOG_ERROR, "Extradata frame dropped, no param sets\n");
+        status = AVERROR_EXTERNAL;
+        goto pe_cleanup;
+    }
+
     CFRelease(buf);
-
-
 
 pe_cleanup:
     CVPixelBufferRelease(pix_buf);
@@ -2691,8 +2766,8 @@ pe_cleanup:
     vtctx->frame_ct_out = 0;
 
     av_assert0(status != 0 || (avctx->extradata && avctx->extradata_size > 0));
-    if (!status)
-        vtenc_free_buf_node(node);
+    // NULL once the node was submitted, so a set node must be freed.
+    vtenc_free_buf_node(node);
 
     return status;
 }
@@ -2701,19 +2776,18 @@ static av_cold int vtenc_close(AVCodecContext *avctx)
 {
     VTEncContext *vtctx = avctx->priv_data;
 
-    if(!vtctx->session) {
-        pthread_cond_destroy(&vtctx->cv_sample_sent);
-        pthread_mutex_destroy(&vtctx->lock);
-        return 0;
+    if (vtctx->session) {
+        /* Drain pending frames before reset discards their nodes. */
+        VTCompressionSessionCompleteFrames(vtctx->session,
+                                           kCMTimeIndefinite);
     }
 
-    VTCompressionSessionCompleteFrames(vtctx->session,
-                                       kCMTimeIndefinite);
+    vtenc_reset(vtctx);
+
     clear_frame_queue(vtctx);
+
     pthread_cond_destroy(&vtctx->cv_sample_sent);
     pthread_mutex_destroy(&vtctx->lock);
-
-    vtenc_reset(vtctx);
 
     return 0;
 }
@@ -2828,6 +2902,7 @@ static const AVOption h264_options[] = {
 
     { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
     { "max_slice_bytes", "Set the maximum number of bytes in an H.264 slice.", OFFSET(max_slice_bytes), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, VE },
+    FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),
     COMMON_OPTIONS
     { NULL },
 };
@@ -2851,7 +2926,8 @@ const FFCodec ff_h264_videotoolbox_encoder = {
     CODEC_LONG_NAME("VideoToolbox H.264 Encoder"),
     .p.type           = AVMEDIA_TYPE_VIDEO,
     .p.id             = AV_CODEC_ID_H264,
-    .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+                        AV_CODEC_CAP_HYBRID,
     .priv_data_size   = sizeof(VTEncContext),
     CODEC_PIXFMTS_ARRAY(avc_pix_fmts),
     .defaults         = vt_defaults,
@@ -2860,6 +2936,7 @@ const FFCodec ff_h264_videotoolbox_encoder = {
     .close            = vtenc_close,
     .p.priv_class     = &h264_videotoolbox_class,
     .caps_internal    = FF_CODEC_CAP_INIT_CLEANUP,
+    .p.wrapper_name   = "videotoolbox",
     .hw_configs       = vt_encode_hw_configs,
 };
 
@@ -2874,6 +2951,7 @@ static const AVOption hevc_options[] = {
 
     { "constant_bit_rate", "Require constant bit rate (macOS 13 or newer)", OFFSET(constant_bit_rate), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, VE },
 
+    FF_DTS_GEN_REORDER_DELAY_OPTION(OFFSET(reorder_delay), VE),
     COMMON_OPTIONS
     { NULL },
 };
@@ -2891,7 +2969,7 @@ const FFCodec ff_hevc_videotoolbox_encoder = {
     .p.type           = AVMEDIA_TYPE_VIDEO,
     .p.id             = AV_CODEC_ID_HEVC,
     .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
-                        AV_CODEC_CAP_HARDWARE,
+                        AV_CODEC_CAP_HYBRID,
     .priv_data_size   = sizeof(VTEncContext),
     CODEC_PIXFMTS_ARRAY(hevc_pix_fmts),
     .defaults         = vt_defaults,
@@ -2932,7 +3010,7 @@ const FFCodec ff_prores_videotoolbox_encoder = {
     .p.type           = AVMEDIA_TYPE_VIDEO,
     .p.id             = AV_CODEC_ID_PRORES,
     .p.capabilities   = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
-                        AV_CODEC_CAP_HARDWARE,
+                        AV_CODEC_CAP_HYBRID,
     .priv_data_size   = sizeof(VTEncContext),
     CODEC_PIXFMTS_ARRAY(prores_pix_fmts),
     .defaults         = vt_defaults,
