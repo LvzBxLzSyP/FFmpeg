@@ -1,39 +1,26 @@
 diff --git a/compat/windows/makedef b/compat/windows/makedef
-index c5755d6cca..2ff643f9ea 100755
+index c5755d6cca..25ac77fa64 100755
 --- a/compat/windows/makedef
 +++ b/compat/windows/makedef
-@@ -53,13 +53,7 @@ trap 'rm -f -- $libname' EXIT
- if [ -n "$AR" ]; then
-     $AR rcs ${libname} $@ >/dev/null
- else
--    machine_flag=""
--    case "$LDFLAGS" in
--    *"machine:arm64ec"*)
--        machine_flag="-machine:arm64ec"
--        ;;
--    esac
+@@ -59,7 +59,7 @@ else
+         machine_flag="-machine:arm64ec"
+         ;;
+     esac
 -    lib.exe ${machine_flag} -out:${libname} $@ >/dev/null
-+    llvm-lib.exe -out:${libname} $@ >/dev/null
++    llvm-lib.exe ${machine_flag} -out:${libname} $@ >/dev/null
  fi
  if [ $? != 0 ]; then
      echo "Could not create temporary library." >&2
 diff --git a/configure b/configure
-old mode 100755
-new mode 100644
-index 21128a80a0..cd6ebe6f9b
+index a4d03303d2..eb160a1a8b 100755
 --- a/configure
 +++ b/configure
-@@ -4991,15 +4991,15 @@ case "$toolchain" in
-     msvc)
-         cl_major_ver=$(cl.exe 2>&1 | sed -n 's/.*Version \([[:digit:]]\{1,\}\)\..*/\1/p')
-         if [ -z "$cl_major_ver" ] || [ $cl_major_ver -ge 18 ]; then
--            cc_default="cl.exe"
--            cxx_default="cl.exe"
-+            cc_default="clang-cl.exe"
-+            cxx_default="clang-cl.exe"
-         else
-             die "Unsupported MSVC version (2013 or newer required)"
-         fi
+@@ -4982,11 +4982,11 @@ case "$toolchain" in
+         esac
+     ;;
+     msvc|msvc-*)
+-        cc_default="cl.exe"
++        cc_default="clang-cl.exe"
          ld_default="$source_path/compat/windows/mslink"
          windres_default="$source_path/compat/windows/mswindres"
          nm_default="dumpbin.exe -symbols"
@@ -42,22 +29,21 @@ index 21128a80a0..cd6ebe6f9b
          case "${arch:-$arch_default}" in
          aarch64|arm64)
              as_default="armasm64.exe"
-@@ -5236,9 +5236,13 @@ msvc_common_flags(){
+@@ -5212,9 +5212,9 @@ msvc_common_flags(){
              -lstdc++)             ;;
              -l*)                  echo ${flag#-l}.lib ;;
              -LARGEADDRESSAWARE)   echo $flag ;;
-+<<<<<<< ours
-             -L*) [ "$_flags_type" != "link" ] || echo -libpath:${flag#-L} ;;
-             -I*) [ "$_flags_type" = "link" ] || echo $flag ;;
-             -D*) [ "$_flags_type" = "link" ] || echo $flag ;;
-+=======
+-            -L*) [ "$_flags_type" != "link" ] || echo -libpath:${flag#-L} ;;
+-            -I*) [ "$_flags_type" = "link" ] || echo $flag ;;
+-            -D*) [ "$_flags_type" = "link" ] || echo $flag ;;
 +            -L*) [ "$_flags_type" = "link" ] && echo "-libpath:${flag#-L}" ;;
-+>>>>>>> theirs
++            -I*) [ "$_flags_type" != "link" ] || echo $flag ;;
++            -D*) [ "$_flags_type" != "link" ] || echo $flag ;;
              -Wl,*)                ;;
              *)                    echo $flag ;;
          esac
-@@ -5490,11 +5494,12 @@ probe_cc(){
-         _DEPCXXFLAGS='$(CXXFLAGS)'
+@@ -5410,11 +5410,12 @@ probe_cc(){
+         _depflags='-showIncludes'
          _cflags_speed="-O2"
          _cflags_size="-O1"
 -        if $_cc -nologo- 2>&1 | grep -q Linker; then
@@ -71,15 +57,15 @@ index 21128a80a0..cd6ebe6f9b
              _flags_filter=msvc_flags
          fi
          _cc_o='-Fo$@'
-@@ -5504,6 +5509,7 @@ probe_cc(){
+@@ -5424,6 +5425,7 @@ probe_cc(){
          _flags='-nologo'
          _cxxflags='-Zc:__cplusplus -EHsc'
          disable stripping
 +        disable inline_asm_nonlocal_labels
-     elif $_cc --version 2>/dev/null | grep -q ^cparser; then
-         _type=cparser
-         _ident=$($_cc --version | head -n1)
-@@ -5594,6 +5600,9 @@ fi
+     fi
+ 
+     eval ${pfx}_type=\$_type
+@@ -5515,6 +5517,9 @@ fi
  if VSLANG=1033 $ar 2>&1 | grep -q ^Microsoft; then
      arflags="-nologo"
      ar_o='-out:$@'
@@ -89,7 +75,7 @@ index 21128a80a0..cd6ebe6f9b
  elif $ar 2>&1 | grep -q "\[D\] "; then
      arflags="rcD"
      ar_o='$@'
-@@ -6263,8 +6272,8 @@ case $target_os in
+@@ -6184,8 +6189,8 @@ case $target_os in
          SLIBSUF=".dll"
          SLIBNAME_WITH_VERSION='$(SLIBPREF)$(FULLNAME)-$(LIBVERSION)$(SLIBSUF)'
          SLIBNAME_WITH_MAJOR='$(SLIBPREF)$(FULLNAME)-$(LIBMAJOR)$(SLIBSUF)'
@@ -100,24 +86,26 @@ index 21128a80a0..cd6ebe6f9b
              if enabled x86_64; then
                  LIBTARGET=x64
              fi
-@@ -7492,7 +7501,7 @@ enabled libvpx            && {
-         die "libvpx enabled but no supported decoders found"
+@@ -7477,6 +7482,7 @@ enabled libvpx            && {
      fi
  }
--
+ 
 +disable inline_asm_nonlocal_labels
  enabled libvvenc          && require_pkg_config libvvenc "libvvenc >= 1.6.1" "vvenc/vvenc.h" vvenc_get_version
  enabled libwebp           && {
      enabled libwebp_encoder      && require_pkg_config libwebp "libwebp >= 0.2.0" webp/encode.h WebPGetEncoderVersion
-@@ -8074,6 +8083,7 @@ if [ -n "$lto" ]; then
+@@ -8042,8 +8048,9 @@ check_optflags -fno-signed-zeros
+ 
+ if [ -n "$lto" ]; then
      test "$cc_type" != "$ld_type" && die "LTO requires same compiler and linker"
-     check_cflags  $lto
+-    check_allcflags $lto
++    check_cflags  $lto
      check_ldflags $lto $cpuflags
 +    disable inline_asm_nonlocal_labels
      disable inline_asm_direct_symbol_refs
      if test "$cc_type" = "clang"; then
          # Clang's LTO fails on Windows, when there are references outside
-@@ -8757,6 +8767,7 @@ SAMPLES:=${samples:-\$(FATE_SAMPLES)}
+@@ -8710,6 +8717,7 @@ SAMPLES:=${samples:-\$(FATE_SAMPLES)}
  LIBFUZZER_PATH=$libfuzzer_path
  IGNORE_TESTS=$ignore_tests
  VERSION_TRACKING=$version_tracking
