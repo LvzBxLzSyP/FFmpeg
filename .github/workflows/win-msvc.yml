@@ -103,9 +103,9 @@ jobs:
       run: |
         $ErrorActionPreference = "Stop"
         
-        Write-Host "Installing LLVM/Clang 23.1.3..."
+        Write-Host "Installing LLVM/Clang 22.1.8..."
         # Visual Studio 18 STL requires Clang 22 or newer (STL1000).
-        choco install llvm --version=23.1.3 -y --force --no-progress
+        choco install llvm --version=22.1.8 -y --force --no-progress
         
         # Verify installation
         $clangPath = "C:\Program Files\LLVM\bin\clang-cl.exe"
@@ -113,7 +113,7 @@ jobs:
             Write-Host "Clang-CL installed successfully"
             $clangVersion = (& $clangPath --version | Select-Object -First 1)
             Write-Host $clangVersion
-            if ($clangVersion -notmatch 'clang version (2[2-9]|[0-9][0-9])\.') {
+            if ($clangVersion -notmatch 'clang version (2[2-9]|[3-9][0-9])\.') {
                 throw "Clang 22 or newer is required by the Visual Studio STL, but detected: $clangVersion"
             }
         } else {
@@ -132,15 +132,25 @@ jobs:
       run: |
         $tripletDir = Join-Path $env:GITHUB_WORKSPACE "vcpkg-triplets"
         New-Item -ItemType Directory -Force -Path $tripletDir | Out-Null
+        $toolchainFile = Join-Path $tripletDir "clang-cl-toolchain.cmake"
+        @'
+        set(CMAKE_C_COMPILER "C:/Program Files/LLVM/bin/clang-cl.exe" CACHE FILEPATH "" FORCE)
+        set(CMAKE_CXX_COMPILER "C:/Program Files/LLVM/bin/clang-cl.exe" CACHE FILEPATH "" FORCE)
+        set(CMAKE_LINKER "C:/Program Files/LLVM/bin/lld-link.exe" CACHE FILEPATH "" FORCE)
+        set(CMAKE_AR "C:/Program Files/LLVM/bin/llvm-lib.exe" CACHE FILEPATH "" FORCE)
+        set(CMAKE_RC_COMPILER "rc.exe" CACHE FILEPATH "" FORCE)
+        '@ | Set-Content -Path $toolchainFile -Encoding utf8
         @'
         set(VCPKG_TARGET_ARCHITECTURE x64)
         set(VCPKG_CRT_LINKAGE dynamic)
         set(VCPKG_LIBRARY_LINKAGE static)
-        set(VCPKG_PLATFORM_TOOLSET ClangCL)
+        set(VCPKG_LOAD_VCVARS_ENV OFF)
+        set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/clang-cl-toolchain.cmake")
+        set(VCPKG_HASH_ADDITIONAL_FILES
+            "${CMAKE_CURRENT_LIST_DIR}/clang-cl-toolchain.cmake"
+        )
         set(VCPKG_CMAKE_CONFIGURE_OPTIONS
-            "-DCMAKE_C_COMPILER=clang-cl"
-            "-DCMAKE_CXX_COMPILER=clang-cl"
-            "-DCMAKE_LINKER=lld-link"
+            "-DCMAKE_GENERATOR=Ninja"
         )
         '@ | Set-Content -Path (Join-Path $tripletDir "x64-windows-static-md-clang.cmake") -Encoding utf8
 
@@ -680,8 +690,14 @@ jobs:
       shell: msys2 {0}
       run: |
         source varset.sh
-        
+
         echo "::group::Normalize library naming for MSVC"
+        VCPKG_PREFIX=$(cygpath -u "$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET")
+        mkdir -p "$PREFIX/include" "$PREFIX/lib"
+        cp -a "$VCPKG_PREFIX/include/." "$PREFIX/include/"
+        cp -a "$VCPKG_PREFIX/lib/." "$PREFIX/lib/"
+        echo "Copied vcpkg headers and libraries from $VCPKG_PREFIX"
+        find "$PREFIX/lib" -maxdepth 1 -type f -iname '*lame*.lib' -print
         cd $PREFIX/lib
         
         # x264
