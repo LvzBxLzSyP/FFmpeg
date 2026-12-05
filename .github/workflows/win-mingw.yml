@@ -38,10 +38,10 @@ jobs:
               mingw-w64-x86_64-pkg-config
               mingw-w64-x86_64-zlib
               mingw-w64-x86_64-rav1e
-              mingw-w64-x86_64-diffutils
               mingw-w64-x86_64-SDL2
               mingw-w64-x86_64-libvpl
               mingw-w64-x86_64-libx264
+              diffutils
             optimization_flags: "-O2 -static -static-libgcc -static-libstdc++ -fno-lto -D_WIN32_WINNT=0x0601"
             link_flags: "-static -static-libgcc -static-libstdc++ -fno-lto -D_WIN32_WINNT=0x0601"
 
@@ -115,12 +115,12 @@ jobs:
               mingw-w64-x86_64-yasm
               mingw-w64-x86_64-pkg-config
               mingw-w64-x86_64-zlib
-              mingw-w64-x86_64-diffutils
               mingw-w64-x86_64-rav1e
               mingw-w64-x86_64-libvpl
               mingw-w64-x86_64-libx264
               mingw-w64-x86_64-SDL2
               mingw-w64-x86_64-lld
+              diffutils
             optimization_flags: "-fuse-ld=lld -O3 -flto=thin -static -D_WIN32_WINNT=0x0601"
             link_flags: "-fuse-ld=lld -static -flto=thin"
 
