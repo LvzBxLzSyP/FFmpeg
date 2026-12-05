@@ -103,14 +103,19 @@ jobs:
       run: |
         $ErrorActionPreference = "Stop"
         
-        Write-Host "Installing LLVM/Clang..."
-        choco install llvm -y --version=23.1.3
+        Write-Host "Installing LLVM/Clang 23.1.7..."
+        # Visual Studio 18 STL requires Clang 22 or newer (STL1000).
+        choco install llvm --version=23.1.7 -y --force --no-progress
         
         # Verify installation
         $clangPath = "C:\Program Files\LLVM\bin\clang-cl.exe"
         if (Test-Path $clangPath) {
             Write-Host "Clang-CL installed successfully"
-            & $clangPath --version
+            $clangVersion = (& $clangPath --version | Select-Object -First 1)
+            Write-Host $clangVersion
+            if ($clangVersion -notmatch 'clang version (2[2-9]|[0-9][0-9])\.') {
+                throw "Clang 22 or newer is required by the Visual Studio STL, but detected: $clangVersion"
+            }
         } else {
             Write-Error "Clang-CL installation failed"
             exit 1
@@ -121,6 +126,30 @@ jobs:
       with:
         runVcpkgInstall: false
         vcpkgGitCommitId: bc38a15b0bee8bc48a49ea267cc32fbb49aedfc4
+
+    - name: Configure vcpkg toolchain
+      shell: pwsh
+      run: |
+        $tripletDir = Join-Path $env:GITHUB_WORKSPACE "vcpkg-triplets"
+        New-Item -ItemType Directory -Force -Path $tripletDir | Out-Null
+        @'
+        set(VCPKG_TARGET_ARCHITECTURE x64)
+        set(VCPKG_CRT_LINKAGE dynamic)
+        set(VCPKG_LIBRARY_LINKAGE static)
+        set(VCPKG_PLATFORM_TOOLSET ClangCL)
+        set(VCPKG_CMAKE_CONFIGURE_OPTIONS
+            "-DCMAKE_C_COMPILER=clang-cl"
+            "-DCMAKE_CXX_COMPILER=clang-cl"
+            "-DCMAKE_LINKER=lld-link"
+        )
+        '@ | Set-Content -Path (Join-Path $tripletDir "x64-windows-static-md-clang.cmake") -Encoding utf8
+
+        if ("${{ matrix.compiler }}" -eq "clang-cl") {
+          "VCPKG_TRIPLET=x64-windows-static-md-clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        } else {
+          "VCPKG_TRIPLET=x64-windows-static-md" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        "VCPKG_OVERLAY_TRIPLETS=$tripletDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
     - name: Setup MSVC Environment
       shell: pwsh
@@ -478,8 +507,9 @@ jobs:
         
         # Install libvpx via vcpkg
         echo "::group::Install libvpx"
-        $GITHUB_WORKSPACE/vcpkg/vcpkg install libvpx[highbitdepth,realtime]:x64-windows-static-md
-        export PKG_CONFIG_PATH=$(cygpath -u "$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/lib/pkgconfig"):$PKG_CONFIG_PATH
+        OVERLAY_TRIPLETS=$(cygpath -u "$VCPKG_OVERLAY_TRIPLETS")
+        $GITHUB_WORKSPACE/vcpkg/vcpkg install "libvpx[highbitdepth,realtime]:$VCPKG_TRIPLET" --overlay-triplets="$OVERLAY_TRIPLETS"
+        export PKG_CONFIG_PATH=$(cygpath -u "$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/lib/pkgconfig"):$PKG_CONFIG_PATH
         echo "::endgroup::"
 
     - name: Build video codec libraries as cmd for VVC
@@ -491,11 +521,8 @@ jobs:
         )
         git clone --depth=1 https://github.com/fraunhoferhhi/vvenc.git
         cd vvenc
-        if "${{ matrix.compiler }}" == "clang-cl" (
-          powershell -Command "Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/LvzBxLzSyP/FFmpeg/refs/heads/master/.github/patches/vvenc/0001-disable-werror.patch' -OutFile '0001-disable-werror.patch'"
-          git apply 0001-disable-werror.patch
-        )
         "C:\Program Files\CMake\bin\cmake.exe" ^
+          -G "Ninja" ^
           -DCMAKE_C_COMPILER=${{ matrix.cc }} ^
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ^
           -DCMAKE_BUILD_TYPE=Release ^
@@ -508,21 +535,15 @@ jobs:
           -DVVENC_ENABLE_WERROR=OFF ^
           -DCMAKE_AR=${{ matrix.msar }} ^
           -DCMAKE_RANLIB=${{ matrix.msranlib }} ^
-          -G "Visual Studio 17 2022" ^
           .
-        if "${{ matrix.compiler }}" == "msvc" (
-          "C:\Program Files\CMake\bin\cmake.exe" --build . --config Release --target install
-        ) else (
-          "C:\Program Files\CMake\bin\cmake.exe" --build . --config Release --target install -- ^
-            /p:PlatformToolset=ClangCL
-        )
+        "C:\Program Files\CMake\bin\cmake.exe" --build . --target install
         cd ..
 
         git clone --depth=1 https://github.com/fraunhoferhhi/vvdec.git
         cd vvdec
         powershell -Command "Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/LvzBxLzSyP/FFmpeg/refs/heads/master/.github/patches/vvdec/0001-fix-MSVC.patch' -OutFile '0001-vvdec-fix-MSVC.patch'"
         git apply 0001-vvdec-fix-MSVC.patch
-        cmake -G "Visual Studio 17 2022" ^
+        cmake -G "Ninja" ^
           -DCMAKE_C_COMPILER=${{ matrix.cc }} ^
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} ^
           -DCMAKE_C_FLAGS_RELEASE="%CFLAGS%" ^
@@ -536,12 +557,7 @@ jobs:
           -DCMAKE_AR=${{ matrix.msar }} ^
           -DCMAKE_RANLIB=${{ matrix.msranlib }} ^
           .
-        if "${{ matrix.compiler }}" == "msvc" (
-          "C:\Program Files\CMake\bin\cmake.exe" --build . --config Release --target install
-        ) else (
-          "C:\Program Files\CMake\bin\cmake.exe" --build . --config Release --target install -- ^
-            /p:PlatformToolset=ClangCL
-        )
+        "C:\Program Files\CMake\bin\cmake.exe" --build . --target install
         cd ..
 
     - name: Build audio & text libraries
@@ -641,23 +657,23 @@ jobs:
       shell: cmd
       run: |
         echo ::group::Build libfreetype
-        %GITHUB_WORKSPACE%\vcpkg\vcpkg install freetype[brotli,bzip2,error-strings,png,subpixel-rendering,zlib]:x64-windows-static-md
+        %GITHUB_WORKSPACE%\vcpkg\vcpkg install "freetype[brotli,bzip2,error-strings,png,subpixel-rendering,zlib]:%VCPKG_TRIPLET%" --overlay-triplets="%VCPKG_OVERLAY_TRIPLETS%"
         echo ::endgroup::
 
         echo ::group::Build mp3lame
-        %GITHUB_WORKSPACE%\vcpkg\vcpkg install mp3lame:x64-windows-static-md
+        %GITHUB_WORKSPACE%\vcpkg\vcpkg install "mp3lame:%VCPKG_TRIPLET%" --overlay-triplets="%VCPKG_OVERLAY_TRIPLETS%"
         echo::endgroup::
 
         echo ::group::Build libFLAC
-        %GITHUB_WORKSPACE%\vcpkg\vcpkg install libflac:x64-windows-static-md
+        %GITHUB_WORKSPACE%\vcpkg\vcpkg install "libflac:%VCPKG_TRIPLET%" --overlay-triplets="%VCPKG_OVERLAY_TRIPLETS%"
         echo ::endgroup::
 
         echo ::group::Build libass
-        %GITHUB_WORKSPACE%\vcpkg\vcpkg install libass:x64-windows-static-md
+        %GITHUB_WORKSPACE%\vcpkg\vcpkg install "libass:%VCPKG_TRIPLET%" --overlay-triplets="%VCPKG_OVERLAY_TRIPLETS%"
         echo ::endgroup::
 
         echo ::group::Build SDL2
-        %GITHUB_WORKSPACE%\vcpkg\vcpkg install sdl2:x64-windows-static-md
+        %GITHUB_WORKSPACE%\vcpkg\vcpkg install "sdl2:%VCPKG_TRIPLET%" --overlay-triplets="%VCPKG_OVERLAY_TRIPLETS%"
         echo ::endgroup::
 
     - name: Normalize library naming
@@ -711,9 +727,11 @@ jobs:
         if [ "${{ matrix.compiler }}" = "clang-cl" ]; then
           unset LDFLAGS
           EXTFLG="--ld=lld-link --host-ld=lld-link"
-          EXTEND_LDFLG="-LIBPATH:D:/a/FFmpeg/build/lib -LIBPATH:$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/lib"
+          EXTARFLG="--ar=llvm-lib.exe"
+          EXTEND_LDFLG="-LIBPATH:D:/a/FFmpeg/build/lib -LIBPATH:$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/lib"
         else
-          EXTEND_LDFLG="-LIBPATH:D:/a/FFmpeg/build/lib -LIBPATH:$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/lib"
+          EXTARFLG=""
+          EXTEND_LDFLG="-LIBPATH:D:/a/FFmpeg/build/lib -LIBPATH:$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/lib"
         fi
         cat > $PREFIX/lib/pkgconfig/libmp3lame.pc << 'EOF'
         prefix=D:/a/FFmpeg/build
@@ -731,7 +749,7 @@ jobs:
         echo "::group::Build FFmpeg"
         
         # Update PKG_CONFIG_PATH to include vcpkg
-        export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$(cygpath -u "$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/lib/pkgconfig"):$PKG_CONFIG_PATH"
+        export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$(cygpath -u "$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/lib/pkgconfig"):$PKG_CONFIG_PATH"
         
         git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg
         cd ffmpeg
@@ -740,7 +758,12 @@ jobs:
         echo "Applying VVC decoder patch..."
         # wget -q -O libvvdec.patch https://raw.githubusercontent.com/wiki/fraunhoferhhi/vvdec/data/patch/v8-0001-avcodec-add-external-dec-libvvdec-for-H266-VVC.patch # don't use this currently, they didn't update!
         wget -q -O libvvdec.patch https://raw.githubusercontent.com/LvzBxLzSyP/FFmpeg/refs/heads/master/.github/patches/vvdec/0002-fraunhofer-didnt-update-their-patch.patch
-        git apply --3way libvvdec.patch || echo "Patch may have already been applied"
+        if ! git apply --3way libvvdec.patch; then
+          echo "::error::The VVdeC FFmpeg patch does not apply to this FFmpeg checkout."
+          git status --short
+          git diff --check || true
+          exit 1
+        fi
         if [ "${{ matrix.compiler }}" = "clang-cl" ]; then
           wget -q https://raw.githubusercontent.com/LvzBxLzSyP/FFmpeg/refs/heads/master/.github/patches/ffmpeg/0001-use-llvm-lib.patch
           git apply --3way 0001-use-llvm-lib.patch
@@ -751,6 +774,7 @@ jobs:
           --toolchain=${{ matrix.toolchain }} \
           --cc=${{ matrix.cc }} \
           --cxx=${{ matrix.cxx }} \
+          $EXTARFLG \
           --enable-gpl \
           --enable-version3 \
           --disable-doc \
@@ -782,8 +806,8 @@ jobs:
           --enable-sdl2 \
           --arch=x86_64 \
           --target-os=win64 \
-          --extra-cflags="$CFLAGS -D_WIN32_WINNT=0x0A00 -ID:/a/FFmpeg/build/include -I$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/include -I$PREFIX/include/amd" \
-          --extra-cxxflags="$CXXFLAGS -D_WIN32_WINNT=0x0A00 -ID:/a/FFmpeg/build/include -I$GITHUB_WORKSPACE/vcpkg/installed/x64-windows-static-md/include -I$PREFIX/include/amd" \
+          --extra-cflags="$CFLAGS -D_WIN32_WINNT=0x0A00 -ID:/a/FFmpeg/build/include -I$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/include -I$PREFIX/include/amd" \
+          --extra-cxxflags="$CXXFLAGS -D_WIN32_WINNT=0x0A00 -ID:/a/FFmpeg/build/include -I$GITHUB_WORKSPACE/vcpkg/installed/$VCPKG_TRIPLET/include -I$PREFIX/include/amd" \
           --extra-ldflags="$EXTEND_LDFLG" $EXTFLG || (cat ffbuild/config.log && exit 1)
         
         echo "Building FFmpeg..."
