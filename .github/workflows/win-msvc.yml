@@ -104,7 +104,7 @@ jobs:
         $ErrorActionPreference = "Stop"
         
         Write-Host "Installing LLVM/Clang..."
-        choco install llvm -y --version=18.1.8
+        choco install llvm -y
         
         # Verify installation
         $clangPath = "C:\Program Files\LLVM\bin\clang-cl.exe"
